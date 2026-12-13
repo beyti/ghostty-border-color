@@ -1,0 +1,126 @@
+#!/bin/sh
+# Set the border color of a Ghostty terminal.
+#
+# `auto` gives each open terminal its own color: the first free one of the 7
+# below, then generated colors that look as different as possible from those in
+# use. Colors are freed when their terminal closes.
+AUTO="orange blue green purple yellow red cyan"
+STATE=${GHOSTTY_COLOR_STATE:-$HOME/.cache/ghostty-color}
+
+usage() {
+  echo "usage: ghostty-color [--tty /dev/ttysNNN] <name|#rrggbb|auto|next|off|list>"
+  echo "names: $AUTO pink teal"
+  echo "auto keeps this terminal's color if it has one; next picks a new one"
+}
+
+hex_of() {
+  case $1 in
+    orange) echo ff8c00 ;; blue) echo 2f80ed ;; green) echo 2ecc71 ;;
+    purple) echo 9b5de5 ;; yellow) echo ffd60a ;; red) echo e63946 ;;
+    cyan) echo 00d9ff ;; pink) echo ff6fb5 ;; teal) echo 00b8a9 ;;
+    *) printf '%s\n' "${1#\#}" | tr A-F a-f | grep -Ex '[0-9a-f]{6}' ;;
+  esac
+}
+
+# Print a color far from every color given as an argument.
+generate() {
+  # ff00af is the shader's "unset" color, so stay away from it too.
+  echo ff00af "$@" | awk '
+    function hexval(s,  i, v) {
+      for (i = 1; i <= length(s); i++) v = v * 16 + index("0123456789abcdef", substr(s, i, 1)) - 1
+      return v
+    }
+    function chan(n, h, s, v,  k) {   # HSV to one RGB channel
+      k = (n + h / 60) % 6
+      k = (k < 4 - k) ? k : 4 - k
+      if (k > 1) k = 1
+      if (k < 0) k = 0
+      return int(255 * v * (1 - s * k) + 0.5)
+    }
+    {
+      for (i = 1; i <= NF; i++) {
+        R[i] = hexval(substr($i, 1, 2)); G[i] = hexval(substr($i, 3, 2)); B[i] = hexval(substr($i, 5, 2))
+      }
+      split("0.75 0.35 0.85", S, " "); split("1 1 0.65", V, " ")
+      best = -1
+      for (h = 0; h < 360; h += 10) for (j = 1; j <= 3; j++) {
+        r = chan(5, h, S[j], V[j]); g = chan(3, h, S[j], V[j]); b = chan(1, h, S[j], V[j])
+        if (0.3 * r + 0.59 * g + 0.11 * b < 90) continue   # too dark on a dark theme
+        near = 1e9
+        for (i = 1; i <= NF; i++) {
+          d = 2 * (r - R[i]) ^ 2 + 4 * (g - G[i]) ^ 2 + 3 * (b - B[i]) ^ 2
+          if (d < near) near = d
+        }
+        if (near > best) { best = near; out = sprintf("%02x%02x%02x", r, g, b) }
+      }
+      print out
+    }'
+}
+
+tty=
+if [ "$1" = --tty ]; then
+  [ $# -ge 2 ] || { usage >&2; exit 2; }
+  tty=${2#/dev/}; shift 2
+fi
+[ $# -eq 1 ] || { usage >&2; exit 2; }
+case $1 in
+  -h|--help) usage; exit ;;
+  auto|next|off|list) ;;
+  *) hex=$(hex_of "$1") || { usage >&2; exit 2; } ;;
+esac
+[ -n "$tty" ] || tty=$(ps -o tty= -p $$ | tr -d ' ')
+case $tty in
+  ttys*) ;;
+  *) [ "$1" = list ] || { echo "ghostty-color: no terminal here, use --tty" >&2; exit 1; } ;;
+esac
+
+# Lock, so terminals opened together don't pick the same color. A lock left
+# behind by a killed run is taken over after about 2 seconds.
+mkdir -p "$STATE" || exit 1
+tries=0
+until mkdir "$STATE/lock" 2>/dev/null; do
+  tries=$((tries + 1))
+  [ $tries -lt 40 ] || break
+  sleep 0.05
+done
+trap 'rmdir "$STATE/lock" 2>/dev/null' EXIT
+trap 'exit 1' HUP INT TERM
+
+# State lines are "tty session-pid hex". The pid (login's, or else the first
+# process on the tty) tells a reused tty number from the terminal that had it.
+sessions=$(ps -axo tty=,pid=,comm= | awk '
+  $1 ~ /^ttys/ { if (!($1 in p) || ($3 ~ /login$/ && !l[$1])) p[$1] = $2; if ($3 ~ /login$/) l[$1] = 1 }
+  END { for (t in p) print t, p[t] }')
+touch "$STATE/sessions"
+live=$(printf '%s\n' "$sessions" | awk '
+  NR == FNR { p[$1] = $2; next }
+  ($1 in p) && p[$1] == $2' - "$STATE/sessions")
+mine=$(printf '%s\n' "$live" | awk -v t="$tty" '$1 == t { print $3 }')
+others=$(printf '%s\n' "$live" | awk -v t="$tty" 'NF && $1 != t')
+used=$(printf '%s\n' "$others" | awk '$3 != "off" { print $3 }')
+
+case $1 in
+  list) [ -z "$live" ] || printf '%s\n' "$live" | awk '{ print $1, ($3 == "off" ? "off" : "#" $3) }'
+        exit ;;
+  off) hex=off ;;
+  auto|next)
+    hex=
+    [ "$1" = next ] || hex=$mine
+    if [ -z "$hex" ]; then
+      [ "$1" = next ] && used="$used $mine"
+      for name in $AUTO; do
+        h=$(hex_of "$name")
+        case " $(echo $used) " in *" $h "*) ;; *) hex=$h; break ;; esac
+      done
+      [ -n "$hex" ] || hex=$(generate $used)
+    fi ;;
+esac
+
+if [ "$hex" = off ]; then
+  printf '\033]104;199\033\\' > "/dev/$tty" || exit 1
+else
+  printf '\033]4;199;#%s\033\\' "$hex" > "/dev/$tty" || exit 1
+fi
+sid=$(printf '%s\n' "$sessions" | awk -v t="$tty" '$1 == t { print $2 }')
+{ [ -z "$others" ] || printf '%s\n' "$others"; echo "$tty $sid $hex"; } > "$STATE/sessions.new" &&
+  mv "$STATE/sessions.new" "$STATE/sessions"
